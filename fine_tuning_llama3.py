@@ -1,13 +1,19 @@
 """
-Отформатированный скрипт для fine-tuning с Unsloth / TRL / PEFT.
-Адаптирован для использования healthvision_dataset.json
+Fine-tuning script (Unsloth / TRL / PEFT) — адаптирован для healthvision_dataset.json
+Изменения и улучшения:
+- Безопасная инициализация токенизатора (pad_token, padding_side)
+- Корректный map() для datasets (batched + remove_columns)
+- Более надёжный выбор fp16/bf16
+- Явная отправка входов на device при генерации
+- Сохранение LoRA/PEFT адаптеров
+- Поддержка русскоязычных инструкций в шаблоне промпта
 """
 
 import os
 import math
 import torch
 import json
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from unsloth import FastLanguageModel
 from datasets import load_dataset, Dataset
 from trl import SFTTrainer
@@ -32,34 +38,37 @@ def check_cuda() -> Dict[str, Any]:
     return info
 
 def build_alpaca_prompt(instruction: str, input_text: str, output_text: str, eos_token: str) -> str:
-    alpaca_prompt = """Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.
+    # Шаблон на русском — ясно указывает роль модели как медицинского эксперта.
+    alpaca_prompt = """
+        Ниже приведена инструкция, описывающая задачу, и вход, содержащий дополнительный контекст.
+        Дайте ответ, который корректно выполняет запрос.
 
-### Instruction:
-You are a medical expert with advanced knowledge in clinical reasoning, diagnostic and treatment planning.
-Please answer the following medical question.
+        ### Instruction:
+        Вы — медицинский эксперт с продвинутыми знаниями в клиническом рассуждении, диагностике и планах лечения.
+        Пожалуйста, ответьте на следующий медицинский вопрос.
 
-### Question:
-{}
+        ### Input:
+        {}
 
-### Response:
-{}"""
+        ### Output:
+        <think>{}"""
     
-    # Форматируем промпт с инструкцией и ответом
     if input_text.strip():
         full_instruction = f"{instruction}\n\n{input_text}"
     else:
         full_instruction = instruction
-        
+
+    # Мы вставляем ожидаемый (целевой) ответ в тренировочный пример (SFT)
     return alpaca_prompt.format(full_instruction, output_text) + eos_token
 
-def formatting_prompts_func(examples, eos_token: str):
-    instructions = examples["instruction"]
-    inputs = examples["input"]
-    outputs = examples["output"]
+def formatting_prompts_func(batch: Dict[str, List[str]], eos_token: str) -> Dict[str, List[str]]:
+    # Ожидается batch с полями "instruction", "input", "output"
     texts = []
+    instructions = batch.get("instruction", [])
+    inputs = batch.get("input", [])
+    outputs = batch.get("output", [])
     for instr, inp, out in zip(instructions, inputs, outputs):
-        text = build_alpaca_prompt(instr, inp, out, eos_token)
-        texts.append(text)
+        texts.append(build_alpaca_prompt(instr, inp, out, eos_token))
     return {"text": texts}
 
 def prepare_model_and_tokenizer(model_name: str = "unsloth/llama-3-8b-bnb-4bit",
@@ -68,7 +77,7 @@ def prepare_model_and_tokenizer(model_name: str = "unsloth/llama-3-8b-bnb-4bit",
                                 load_in_4bit: bool = True,
                                 peft_r: int = 16,
                                 peft_target_modules: Optional[list] = None):
-    """Загружает модель через unsloth.FastLanguageModel и применяет LoRA (PEFT)."""
+    """Загружает модель через FastLanguageModel и применяет LoRA (PEFT)."""
     if peft_target_modules is None:
         peft_target_modules = [
             "q_proj", "k_proj", "v_proj", "o_proj",
@@ -82,6 +91,14 @@ def prepare_model_and_tokenizer(model_name: str = "unsloth/llama-3-8b-bnb-4bit",
         load_in_4bit = load_in_4bit,
     )
 
+    # Безопасные настройки токенизатора: pad_token может отсутствовать
+    if tokenizer.pad_token is None:
+        # часто безопасно назначить pad_token == eos_token
+        tokenizer.pad_token = tokenizer.eos_token
+    # ставим правую паддинг-сторону (для causal models обычно right)
+    tokenizer.padding_side = getattr(tokenizer, "padding_side", "right")
+
+    # Применяем PEFT (LoRA)
     model = FastLanguageModel.get_peft_model(
         model,
         r = peft_r,
@@ -98,16 +115,43 @@ def prepare_model_and_tokenizer(model_name: str = "unsloth/llama-3-8b-bnb-4bit",
     return model, tokenizer
 
 def prepare_dataset(tokenizer, eos_token: str, dataset_path: str = "healthvision_dataset.json", split: str = "train"):
-    """Загружает и форматирует датасет из JSON файла для SFTTrainer."""
-    
-    # Загружаем датасет из JSON файла
+    """Загружает и форматирует датасет из JSON файла для SFTTrainer.
+    Ожидается, что JSON содержит объекты с полями: instruction, input, output (в любом порядке).
+    """
+    # Загружаем датасет
     ds = load_dataset('json', data_files=dataset_path, split=split)
-    
-    # Форматируем промпты
-    mapped = ds.map(lambda ex: formatting_prompts_func(ex, eos_token), batched=True)
+
+    # Если в данных есть лишние колонки — удаляем их при map()
+    # Форматируем промпты (batched) и возвращаем поле "text"
+    mapped = ds.map(lambda ex: formatting_prompts_func(ex, eos_token),
+                    batched=True,
+                    remove_columns=ds.column_names)
+    # TRL SFTTrainer ожидает поле с необработанным текстом (dataset_text_field="text")
     return mapped
 
 def build_trainer(model, tokenizer, train_dataset, max_seq_length: int = 2048):
+    # Надёжный выбор fp16/bf16: bf16 только если аппаратно поддерживается.
+    bf16_support = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    fp16_flag = torch.cuda.is_available() and not bf16_support
+
+    training_args = TrainingArguments(
+        per_device_train_batch_size = 2,
+        gradient_accumulation_steps = 4,
+        warmup_steps = 5,
+        max_steps = 120,
+        num_train_epochs = 1,
+        learning_rate = 2e-4,
+        fp16 = fp16_flag,
+        bf16 = bf16_support,
+        logging_steps = 1,
+        optim = "adamw_8bit",  # требует bitsandbytes
+        weight_decay = 0.01,
+        lr_scheduler_type = "linear",
+        seed = 3407,
+        output_dir = "outputs",
+        save_strategy = "no",  # можно настроить на "steps" и save_steps если нужно
+    )
+
     trainer = SFTTrainer(
         model = model,
         tokenizer = tokenizer,
@@ -116,22 +160,7 @@ def build_trainer(model, tokenizer, train_dataset, max_seq_length: int = 2048):
         max_seq_length = max_seq_length,
         dataset_num_proc = 2,
         packing = False,
-        args = TrainingArguments(
-            per_device_train_batch_size = 2,
-            gradient_accumulation_steps = 4,
-            warmup_steps = 5,
-            max_steps = 120,
-            num_train_epochs = 1,
-            learning_rate = 2e-4,
-            fp16 = not torch.cuda.is_bf16_supported(),
-            bf16 = torch.cuda.is_bf16_supported(),
-            logging_steps = 1,
-            optim = "adamw_8bit",
-            weight_decay = 0.01,
-            lr_scheduler_type = "linear",
-            seed = 3407,
-            output_dir = "outputs",
-        ),
+        args = training_args,
     )
     return trainer
 
@@ -150,26 +179,36 @@ def run_training_and_save(model, tokenizer, trainer):
     trainer_stats = trainer.train()
     print_gpu_stats("after training")
 
-    used_memory = round(torch.cuda.max_memory_reserved() / 1024**3, 3)
+    # Сохранение LoRA-адаптеров/модели (PEFT)
     try:
+        model.save_pretrained("lora_model")
+        # если требуется сохранить также tokenizer
+        tokenizer.save_pretrained("lora_model")
+        print("Saved lora_model/ (LoRA adapters + tokenizer)")
+    except Exception as e:
+        print("Ошибка при сохранении модели/адаптеров:", str(e))
+
+    # Лёгкая статистика по тренировке (если есть)
+    try:
+        used_memory = round(torch.cuda.max_memory_reserved() / 1024**3, 3)
         props = torch.cuda.get_device_properties(0)
         max_memory = round(props.total_memory / 1024**3, 3)
         used_percentage = round(used_memory / max_memory * 100, 3)
-        print(f"{trainer_stats.metrics.get('train_runtime', 'N/A')} seconds used for training.")
-        print(f"{round(trainer_stats.metrics.get('train_runtime', 0) / 60, 2)} minutes used for training.")
-        print(f"Peak reserved memory = {used_memory} GB. Peak reserved memory % of max memory = {used_percentage} %.")
+        print(f"Peak reserved memory = {used_memory} GB ({used_percentage} % of max).")
     except Exception:
         pass
 
-    # Сохранение LoRA-адаптеров/модели
-    model.save_pretrained("lora_model")
-    print("Saved lora_model/ (LoRA adapters)")
+    return trainer_stats
 
-def example_generation(model, tokenizer, prompt_instruction: str, prompt_input: str, max_new_tokens: int = 512):
+def example_generation(model, tokenizer, prompt_instruction: str, prompt_input: str, max_new_tokens: int = 256, device: str = "cuda"):
     eos = tokenizer.eos_token
     prompt_text = build_alpaca_prompt(prompt_instruction, prompt_input, "", eos)
-    inputs = tokenizer([prompt_text], return_tensors="pt").to("cuda")
-    outputs = model.generate(**inputs, max_new_tokens=max_new_tokens, use_cache=True)
+    tokenized = tokenizer([prompt_text], return_tensors="pt", padding=True, truncation=True)
+    # отправляем на устройство
+    device_torch = torch.device(device if torch.cuda.is_available() else "cpu")
+    tokenized = {k: v.to(device_torch) for k, v in tokenized.items()}
+    # generate
+    outputs = model.generate(**tokenized, max_new_tokens=max_new_tokens, use_cache=True)
     decoded = tokenizer.batch_decode(outputs, skip_special_tokens=True)
     return decoded
 
@@ -177,7 +216,6 @@ def main():
     cuda_info = check_cuda()
     print("CUDA info:", cuda_info)
 
-    # Параметры
     MAX_SEQ_LENGTH = 2048
     LOAD_IN_4BIT = True
     MODEL_NAME = "unsloth/llama-3-8b-bnb-4bit"
@@ -190,53 +228,52 @@ def main():
         load_in_4bit=LOAD_IN_4BIT,
     )
 
-    eos = tokenizer.eos_token
-    
-    # Подготовка датасета из healthvision_dataset.json
+    eos = tokenizer.eos_token or "</s>"
+
+    # Подготовка датасета
+    dataset_path = "healthvision_dataset.json"  # укажите путь
     dataset = prepare_dataset(
-        tokenizer, 
-        eos, 
-        dataset_path="healthvision_dataset.json",  # Укажите правильный путь к файлу
+        tokenizer,
+        eos,
+        dataset_path=dataset_path,
         split="train"
     )
 
     # Собираем trainer
     trainer = build_trainer(model, tokenizer, dataset, max_seq_length=MAX_SEQ_LENGTH)
 
-    # Тренируем
-    run_training_and_save(model, tokenizer, trainer)
+    # Тренируем и сохраняем
+    stats = run_training_and_save(model, tokenizer, trainer)
+    print("Training stats:", getattr(stats, "metrics", stats))
 
-    # Примеры генерации после тренировки с медицинскими вопросами
-    print("Example generation 1 (медицинский вопрос):")
+    # Примеры генерации
+    print("\nExample generation 1 (медицинский вопрос):")
     result1 = example_generation(
-        model, 
-        tokenizer, 
-        "Какие жалобы характерны для заболевания: Фибрилляция и трепетание предсердий?", 
-        "", 
-        max_new_tokens=512
+        model,
+        tokenizer,
+        "Какие жалобы характерны для фибрилляции предсердий?",
+        "",
+        max_new_tokens=256
     )
     print(result1[0])
 
     print("\nExample generation 2 (медицинский вопрос):")
     result2 = example_generation(
-        model, 
-        tokenizer, 
-        "Что такое артериальная гипертензия?", 
-        "", 
-        max_new_tokens=512
+        model,
+        tokenizer,
+        "Дайте краткое определение артериальной гипертензии и основные рекомендации по контролю.",
+        "",
+        max_new_tokens=256
     )
     print(result2[0])
 
+    # Streamed generation (если нужен streamer)
     print("\nExample generation 3 (streamed):")
     streamer = TextStreamer(tokenizer)
-    prompt = build_alpaca_prompt(
-        "Опишите основные симптомы сахарного диабета", 
-        "", 
-        "", 
-        eos
-    )
-    inputs = tokenizer([prompt], return_tensors="pt").to("cuda")
-    _ = model.generate(**inputs, streamer=streamer, max_new_tokens=512)
+    prompt = build_alpaca_prompt("Опишите основные симптомы сахарного диабета", "", "", eos)
+    tokenized = tokenizer([prompt], return_tensors="pt", padding=True, truncation=True)
+    tokenized = {k: v.to("cuda") for k, v in tokenized.items()} if torch.cuda.is_available() else tokenized
+    _ = model.generate(**tokenized, streamer=streamer, max_new_tokens=256)
 
 if __name__ == "__main__":
     main()
