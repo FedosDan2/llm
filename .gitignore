@@ -1,1 +1,30 @@
-model
+# Папки с моделями
+model/
+models/
+saved_models/
+
+# Веса моделей
+*.safetensors
+*.bin
+*.pth
+*.pt
+
+# Кэш Python
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints
+
+# Окружения
+.env/
+.venv/
+venv/
+
+# Логи
+logs/
+wandb/
+
+# Системные файлы
+.DS_Store
+Thumbs.db
