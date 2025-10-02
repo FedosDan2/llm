@@ -9,10 +9,8 @@ Fine-tuning script (Unsloth / TRL / PEFT) — адаптирован для heal
 - Поддержка русскоязычных инструкций в шаблоне промпта
 """
 
-import os
-import math
+
 import torch
-import json
 from typing import Optional, Dict, Any, List
 from unsloth import FastLanguageModel
 from datasets import load_dataset, Dataset
